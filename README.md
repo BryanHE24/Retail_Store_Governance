@@ -8,6 +8,8 @@ What happens when two people run the same query on a sales table? In this Databr
 2. **Silver** cleans and types the data, keeps valid cancellations, and sends 1,338 rejected rows to quarantine. Unity Catalog filters rows and masks customer IDs when users query the clean table.
 3. **Gold** summarizes gross sales, cancellations, and net sales by day and country. Power BI reads the summary through DirectQuery.
 
+![Power BI dashboard showing retail sales, cancellations, and net sales by country and year](assets/power-bi-dashboard.png)
+
 ## What I verified
 
 | Silver query result | Employee | Manager |
