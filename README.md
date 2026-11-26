@@ -4,6 +4,14 @@
 
 This lab took 541,909 retail invoice lines through Bronze, Silver, and Gold, then connected the Gold aggregates to Power BI. The governance test asked whether two Databricks identities querying the same Silver table would see different rows and customer IDs. Employee saw 494,140 UK rows with every customer ID masked. Manager saw 540,571 rows across 38 countries and 406,829 non-null customer IDs.
 
+## Run the source
+
+1. In Unity Catalog, create the `retail_governance` catalog, its `bronze`, `silver`, and `gold` schemas, and the `retail_governance.bronze.source_files` volume. Upload the [UCI Online Retail dataset](https://archive.ics.uci.edu/dataset/352/online+retail) as `online_retail.csv`.
+2. In [`Exploration.sql`](explorations/Exploration.sql), replace `manager@example.com` with the Manager identity returned by `session_user()`. Run the cell defining both SQL functions before the first pipeline update.
+3. Create a Lakeflow Spark Declarative Pipeline with `retail_governance` as its default catalog and `bronze` as its default schema. Add the three files in [`transformations/`](transformations/) as pipeline sources. Run the pipeline as Manager so Gold includes all countries.
+4. In [`GOVERNANCE.py`](explorations/GOVERNANCE.py), replace `employee@example.com` with your Employee login. Run the grant cell as an authorized owner, then use separate Manager and Employee sessions to run the verification queries. Run the revoke cell separately when testing access removal.
+5. Set `source_path` in `Exploration.sql` to the source CSV path before running its first query. Use [`explorations/`](explorations/) to profile Bronze, validate Silver and Gold, and reconcile the Power BI report.
+
 ## 1. Dataset and architecture
 
 The source was the UCI Online Retail dataset, which records invoice lines from a UK-based online retailer from December 1, 2010 through December 9, 2011. Its eight source fields are `InvoiceNo`, `StockCode`, `Description`, `Quantity`, `InvoiceDate`, `UnitPrice`, `CustomerID`, and `Country`. Invoice numbers starting with `C` indicate cancellations. Monetary amounts are in GBP. [UCI dataset and attribution](https://archive.ics.uci.edu/dataset/352/online+retail)
@@ -66,53 +74,22 @@ The Gold refresh ran as Manager, which could read every country from the protect
 | Bronze raw, source-volume files, Silver quarantine | Direct reads denied | Direct-read results were not recorded |
 | Gold daily sales by country | Read allowed when granted | Read allowed and used for the Gold refresh |
 
-Prepare separate Employee and Manager test identities. Assign them to the corresponding account groups, give them access to the workspace and SQL warehouse, and verify that the Employee identity does not also belong to the Manager group. Object access and fine-grained controls worked together. Readers needed `USE CATALOG`, `USE SCHEMA` for each approved schema, and `SELECT` on the approved table. The Silver mask and filter ran at query time. Direct file access uses the separate `READ VOLUME` privilege. Broad catalog or schema grants can be inherited, so checking the effective reader access mattered. [Unity Catalog privileges](https://docs.databricks.com/aws/en/data-governance/unity-catalog/access-control/privileges-reference) · [Row filters and column masks](https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks)
+Prepare separate Employee and Manager test identities. Give them access to the workspace and SQL warehouse, and configure the Manager login in both functions. Object access and fine-grained controls worked together. Readers needed `USE CATALOG`, `USE SCHEMA` for each approved schema, and `SELECT` on the approved table. The Silver mask and filter ran at query time. Direct file access uses the separate `READ VOLUME` privilege. Broad catalog or schema grants can be inherited, so checking the effective reader access mattered. [Unity Catalog privileges](https://docs.databricks.com/aws/en/data-governance/unity-catalog/access-control/privileges-reference) · [Row filters and column masks](https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks)
 
 ### Policy logic and grants
 
 The lab attached two SQL functions to the Silver table. `retail_country_filter` allowed managers to see the complete table and limited other authorized readers to the United Kingdom. `retail_customer_mask` returned the stored customer ID for managers and `NULL` for other authorized readers.
 
-The SQL below reconstructs the applied behavior using the observed table and function names. Substitute your account-group names for `retail_managers` and `retail_employees`. Run as an authorized owner after creating the clean and Gold tables. The statements show how to attach the controls to an existing table.
-
-```sql
-CREATE OR REPLACE FUNCTION retail_governance.silver.retail_country_filter(
-  country STRING
-)
-RETURNS BOOLEAN
-RETURN is_account_group_member('retail_managers')
-    OR country = 'United Kingdom';
-
-CREATE OR REPLACE FUNCTION retail_governance.silver.retail_customer_mask(
-  customer_id STRING
-)
-RETURNS STRING
-RETURN CASE
-  WHEN is_account_group_member('retail_managers') THEN customer_id
-  ELSE CAST(NULL AS STRING)
-END;
-
-ALTER TABLE retail_governance.silver.retail_clean
-  SET ROW FILTER retail_governance.silver.retail_country_filter ON (Country);
-
-ALTER TABLE retail_governance.silver.retail_clean
-  ALTER COLUMN CustomerID SET MASK retail_governance.silver.retail_customer_mask;
-
--- Repeat these grants for the manager group.
-GRANT USE CATALOG ON CATALOG retail_governance TO `retail_employees`;
-GRANT USE SCHEMA ON SCHEMA retail_governance.silver TO `retail_employees`;
-GRANT USE SCHEMA ON SCHEMA retail_governance.gold TO `retail_employees`;
-GRANT SELECT ON TABLE retail_governance.silver.retail_clean TO `retail_employees`;
-GRANT SELECT ON TABLE retail_governance.gold.daily_sales_by_country TO `retail_employees`;
-```
+The lab used two individual logins. The Silver materialized view attaches both functions in [`silver.py`](transformations/silver.py). The functions use `session_user()` to identify the Manager, and the grants in [`GOVERNANCE.py`](explorations/GOVERNANCE.py) target the Employee login directly.
 
 ### Test 1 · Query the same Silver table as Employee and Manager
 
-Run the same aggregate query in separate authenticated sessions. Confirm the identity and group membership so that the result reflects the intended role. The non-null ID count is an invoice-line count.
+Run the same aggregate query in separate authenticated sessions. Confirm the session identity so that the result reflects the intended role. The non-null ID count is an invoice-line count.
 
 ```sql
 SELECT
   session_user() AS test_identity,
-  is_account_group_member('retail_managers') AS is_manager;
+  session_user() = 'manager@example.com' AS is_manager;
 
 SELECT
   COUNT(*) AS visible_rows,
@@ -162,10 +139,10 @@ FROM retail_governance.gold.daily_sales_by_country;
 
 -- Owner actions. Run the Employee query between these statements.
 REVOKE SELECT ON TABLE retail_governance.gold.daily_sales_by_country
-FROM `retail_employees`;
+FROM `employee@example.com`;
 
 GRANT SELECT ON TABLE retail_governance.gold.daily_sales_by_country
-TO `retail_employees`;
+TO `employee@example.com`;
 ```
 
 If a role can still read after its direct grant is revoked, check `SHOW GRANTS`, inherited privileges at the schema and catalog, and other group memberships.
